@@ -3,10 +3,12 @@
 //! `METHOD_BUFFERED`: input copied at submit; output at IRP completion.
 //! Output and OVERLAPPED must outlive the IRP. Input and output must not alias.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "ds4")]
 use crate::internal::ds4_output_router::{Ds4OutputRouter, RouterCore};
@@ -17,7 +19,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
 };
-use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
     FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -38,7 +40,13 @@ use crate::internal::overlapped::{
     BusHandle, IOCTL_TEARDOWN_TIMEOUT_MS, IoctlBuffers, OverlappedCall, WAIT_POLL_MS,
     ensure_full_transfer,
 };
-use crate::target::Target;
+use crate::target::{Target, TargetType};
+
+/// Longest [`Bus::unplug`] waits for the driver to create a pad it has not
+/// started yet. On a host busy with 144 plugs at once the longest wait seen
+/// was 1.3 s.
+const UNPLUG_ENUMERATION_WAIT: Duration = Duration::from_secs(5);
+const UNPLUG_ENUMERATION_POLL: Duration = Duration::from_millis(5);
 
 const VIGEM_GUID: GUID = GUID::from_values(
     0x96E42B22,
@@ -173,6 +181,9 @@ struct BusShared {
     device_path: Option<Vec<u16>>,
     #[cfg(feature = "ds4")]
     ds4_output: Mutex<Ds4OutputSlot>,
+    /// Pads plugged on this handle that the driver had not confirmed started
+    /// when [`Bus::plug`] returned. [`Bus::unplug`] waits for these to exist.
+    unstarted: Mutex<HashMap<u32, TargetType>>,
 }
 
 /// The DS4 await-output router and the bus handle it listens on.
@@ -205,6 +216,7 @@ impl Bus {
                 device_path,
                 #[cfg(feature = "ds4")]
                 ds4_output: Mutex::new(Ds4OutputSlot::default()),
+                unstarted: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -557,6 +569,7 @@ impl Bus {
                 // The call has been cancelled and drained by now; if the driver
                 // created the pad anyway, nobody would own it. Unplug only
                 // touches this handle's pads, and the serial is still ours.
+                self.unstarted().insert(serial_no, target.kind);
                 let _ = self.unplug(serial_no);
             }
             return Err(BusError::from_ioctl(
@@ -565,6 +578,9 @@ impl Bus {
                 e,
             ));
         }
+
+        // Until the driver confirms the pad, unplug has to wait for it to exist.
+        self.unstarted().insert(serial_no, target.kind);
 
         let wait_ready = WaitDeviceReady {
             size: wire_size_of::<WaitDeviceReady>(),
@@ -584,7 +600,10 @@ impl Bus {
         };
 
         match wait_result {
-            Ok(_) => Ok(PlugReadiness::Confirmed),
+            Ok(_) => {
+                self.unstarted().remove(&serial_no);
+                Ok(PlugReadiness::Confirmed)
+            }
             Err(e) => {
                 if let Some(readiness) = readiness_after_wait_error(&e) {
                     return Ok(readiness);
@@ -599,7 +618,69 @@ impl Bus {
         }
     }
 
+    fn unstarted(&self) -> std::sync::MutexGuard<'_, HashMap<u32, TargetType>> {
+        self.inner
+            .unstarted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until the driver has created pad `serial_no`.
+    ///
+    /// A plugged pad does not exist in the driver until Windows has enumerated
+    /// it. Until then a submit answers "no such device", so a neutral report
+    /// is used as the probe; any other answer means the pad is there.
+    ///
+    /// Fails with `ERROR_TIMEOUT` if the pad is still missing after
+    /// [`UNPLUG_ENUMERATION_WAIT`].
+    fn wait_until_enumerated(
+        &self,
+        serial_no: u32,
+        kind: TargetType,
+    ) -> Result<(), windows::core::Error> {
+        let mut call = OverlappedCall::new(Arc::clone(self.handle()))?;
+        let deadline = Instant::now() + UNPLUG_ENUMERATION_WAIT;
+        loop {
+            let probe = match kind {
+                #[cfg(feature = "x360")]
+                TargetType::Xbox360 => {
+                    self.update_x360_on(&mut call, serial_no, &X360Report::default())
+                }
+                #[cfg(feature = "ds4")]
+                TargetType::DualShock4 => {
+                    self.update_ds4_on(&mut call, serial_no, &Ds4Report::default())
+                }
+                #[allow(unreachable_patterns)]
+                _ => return Ok(()),
+            };
+            if !matches!(probe, Err(BusError::DeviceGone { .. })) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(ERROR_TIMEOUT.to_hresult().into());
+            }
+            std::thread::sleep(UNPLUG_ENUMERATION_POLL);
+        }
+    }
+
+    /// Unplug pad `serial_no` if this handle plugged it.
+    ///
+    /// The driver's unplug, and its clean-up when the handle closes, only see
+    /// pads Windows has already enumerated. For a pad that is still on its way
+    /// both do nothing, and the unplug IOCTL still succeeds. A pad the driver
+    /// did not confirm at plug is therefore waited for first, which can take up
+    /// to [`UNPLUG_ENUMERATION_WAIT`] on top of the IOCTL itself.
+    ///
+    /// If that wait fails, the unplug is still sent in case the pad has just
+    /// appeared, but the wait's error is returned: the driver's success would
+    /// not mean the pad is gone.
     pub(crate) fn unplug(&self, serial_no: u32) -> Result<(), BusError> {
+        let unstarted = self.unstarted().remove(&serial_no);
+        let enumerated = match unstarted {
+            Some(kind) => self.wait_until_enumerated(serial_no, kind),
+            None => Ok(()),
+        };
+
         let unplug = UnPlugTarget {
             size: wire_size_of::<UnPlugTarget>(),
             serial_no,
@@ -619,7 +700,7 @@ impl Bus {
         }
         .map_err(map_ioctl(Operation::UNPLUG_TARGET, Some(serial_no)))?;
 
-        Ok(())
+        enumerated.map_err(map_ioctl(Operation::UNPLUG_TARGET, Some(serial_no)))
     }
 
     #[cfg(feature = "x360")]
@@ -1406,6 +1487,35 @@ mod tests {
         }
         alive.store(false, Ordering::Release);
         drop(handle);
+    }
+
+    /// Unplugging a pad that never appears reports a timeout, not success.
+    ///
+    /// The driver accepts an unplug for a pad it has not created yet and does
+    /// nothing. A serial that was never plugged, marked as still starting,
+    /// looks exactly like such a pad.
+    #[test]
+    #[ignore = "requires ViGEmBus driver"]
+    #[cfg(feature = "x360")]
+    fn unplug_of_a_pad_that_never_appears_times_out() {
+        let bus = Bus::connect().expect("ViGEmBus must be installed for this test");
+        let never = 99_998u32;
+        bus.unstarted().insert(never, TargetType::Xbox360);
+
+        let start = Instant::now();
+        let err = bus
+            .unplug(never)
+            .expect_err("the pad never appeared, so the unplug did nothing");
+        assert!(start.elapsed() >= UNPLUG_ENUMERATION_WAIT);
+        assert!(
+            err.win32_source()
+                .is_some_and(Win32Error::is_local_ioctl_timeout),
+            "expected a timeout, got {err:?}"
+        );
+        assert!(
+            bus.unstarted().is_empty(),
+            "the serial must not stay marked as starting"
+        );
     }
 
     /// Spawning and dropping notification workers releases Arc clones and does not

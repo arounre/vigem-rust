@@ -931,3 +931,83 @@ fn ds4_wait_for_ready_survives_slow_host() {
         "wait_for_ready failed on a pad that was still coming up: {failures:#?}"
     );
 }
+
+/// A pad dropped straight after `plug` is gone afterwards, even when the plug
+/// was too slow for the driver to confirm it.
+///
+/// Many clients plug and drop pads at once, which keeps Windows busy enough
+/// that most plugs return before the pad is enumerated. The driver ignores an
+/// unplug for such a pad, so without the wait in the crate's unplug dozens of
+/// pads are still plugged in seconds later.
+///
+/// Pads that were already present before the test are ignored.
+#[test]
+#[ignore = "requires ViGEmBus driver"]
+#[cfg(all(feature = "ds4", feature = "x360"))]
+fn pad_dropped_after_slow_plug_is_unplugged() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    const CLIENTS: usize = 12;
+    const PLUGS_PER_CLIENT: usize = 12;
+    const ROUNDS: usize = 2;
+
+    fn leftover(observer: &Client, baseline: &BTreeSet<u32>, wait: Duration) -> BTreeSet<u32> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let occupied = observer.occupied_serials().expect("occupied_serials");
+            let left: BTreeSet<u32> = occupied.difference(baseline).copied().collect();
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    let _guard = driver_lock();
+    let observer = Client::connect().expect("ViGEmBus must be installed for this test");
+    let baseline = observer.occupied_serials().expect("occupied_serials");
+
+    for round in 0..ROUNDS {
+        let clients: Vec<Client> = (0..CLIENTS)
+            .map(|_| Client::connect().expect("client"))
+            .collect();
+        let start = Arc::new(Barrier::new(CLIENTS));
+        let workers: Vec<_> = clients
+            .iter()
+            .cloned()
+            .map(|client| {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    // Plug errors are expected here (serial window full).
+                    (0..PLUGS_PER_CLIENT)
+                        .filter(|i| {
+                            if i % 2 == 0 {
+                                client.new_ds4_target().plug().map(drop).is_ok()
+                            } else {
+                                client.new_x360_target().plug().map(drop).is_ok()
+                            }
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        let plugged: usize = workers
+            .into_iter()
+            .map(|w| w.join().expect("worker panicked"))
+            .sum();
+
+        // The clients are still open, so only the unplugs can have removed pads.
+        let left = leftover(&observer, &baseline, Duration::from_secs(5));
+        eprintln!(
+            "round {round}: {plugged} pads plugged and dropped, {} left",
+            left.len()
+        );
+        assert!(
+            left.is_empty(),
+            "pads still plugged in after their handles were dropped: {left:?}"
+        );
+        drop(clients);
+    }
+}

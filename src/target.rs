@@ -23,6 +23,11 @@
 //! `max_targets` × a few seconds if the bus is wedged). Call
 //! [`unplug`](TargetHandle::unplug) at a time you can block.
 //!
+//! The driver cannot unplug a pad Windows is still creating, which can be the
+//! case right after a slow `plug`. Unplugging such a pad, by call or by drop,
+//! first waits up to 5 s for it to appear; normally this takes well under a
+//! second. Only an explicit unplug can report that the wait ran out.
+//!
 //! # Sharing
 //!
 //! [`Client`] and [`TargetHandle`] are `Send + Sync` and cheap to clone. Clone
@@ -512,7 +517,11 @@ impl<T: Device, S> TargetHandle<T, S> {
     ///
     /// - [`ClientError::ClientNoLongerExists`]: the client was already dropped
     /// - [`ClientError::TargetDoesNotExist`]: already unplugged
-    /// - [`ClientError::Bus`]: the driver failed the unplug request
+    /// - [`ClientError::Bus`]: the driver failed the unplug request, or Windows
+    ///   had not created the pad after 5 s (Win32 1460, `ERROR_TIMEOUT`). In the
+    ///   second case the pad may still appear. Dropping every [`Client`] and
+    ///   handle after it has appeared removes it; dropping them earlier leaves
+    ///   the pad plugged in until reboot.
     pub fn unplug(&self) -> Result<(), ClientError> {
         let Some(inner_arc) = self.inner.client_inner.upgrade() else {
             return Err(ClientError::ClientNoLongerExists);

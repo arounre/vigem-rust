@@ -624,8 +624,9 @@ impl Client {
     /// # Errors
     ///
     /// - [`ClientError::Poisoned`]: another thread panicked while holding client state
-    /// - [`ClientError::Bus`]: the first driver unplug failure (remaining pads
-    ///   are still attempted)
+    /// - [`ClientError::Bus`]: the first unplug failure (remaining pads are
+    ///   still attempted), including a pad Windows did not create in time; see
+    ///   [`TargetHandle::unplug`](crate::TargetHandle::unplug)
     ///
     /// Returns `Ok(())` if there were no pads.
     pub fn unplug_all(&self) -> Result<(), ClientError> {
@@ -939,6 +940,7 @@ impl Drop for ClientInner {
         // Best-effort unplug; clear `alive` first for hot-path handles.
         // Each unplug is teardown-bounded (~1 s + up to ~2 s drain); targets run
         // serially, so worst case is roughly max_targets x ~3 s if the bus is wedged.
+        // A pad Windows is still creating adds up to 5 s, see `Bus::unplug`.
         for target in self.targets.values() {
             target.alive.store(false, Ordering::Release);
             let _ = self.bus.unplug(target.serial_no);

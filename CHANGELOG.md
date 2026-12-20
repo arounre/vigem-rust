@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2]
+
+### Fixed
+
+- **Pads unplugged straight after a slow plug stayed connected.** On a slow or busy system `plug`
+  can return before Windows has created the new pad. ViGEmBus ignores an unplug for such a pad
+  but reports success, and its clean-up when the client closes misses the pad too. The pad then
+  stayed plugged in until the `Client` was dropped, or until reboot if the `Client` was dropped
+  before the pad appeared. `unplug`, `unplug_all` and the drops of `TargetHandle` and `Client` now
+  wait for such a pad to appear before unplugging it. The wait is normally well under a second and
+  is capped at 5 s per pad. If it runs out, `unplug` and `unplug_all` return `BusError::Ioctl` with
+  Win32 1460 (`ERROR_TIMEOUT`) instead of `Ok`, because the pad may still appear. A drop cannot
+  report this, and a process that exits before the pad appears still leaves it behind until reboot.
+
 ## [0.2.1]
 
 ### Added
