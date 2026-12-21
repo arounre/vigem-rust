@@ -144,7 +144,7 @@ pub struct X360Notification {
     pub small_motor: u8,
     /// Player LED index from the host. Prefer this over `user_index`.
     ///
-    /// Typically `0..=3` on a real pad. This crate forwards the driver value as-is.
+    /// `0..=3`, or 255 if the pad has no XInput slot (only four pads get one).
     pub led_number: u8,
 }
 

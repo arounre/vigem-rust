@@ -830,8 +830,11 @@ impl TargetHandle<DualShock4, Pending> {
 ///
 /// # Lifetime
 ///
-/// Delivery starts with the first subscription and stops when the **last**
-/// receiver is dropped, when the pad is unplugged, or when the client is dropped.
+/// The driver queues feedback while nobody is subscribed, so a new receiver may
+/// get old events first. Subscribe as soon as the pad is ready to avoid this.
+///
+/// Delivery stops when the **last** receiver is dropped, when the pad is
+/// unplugged, or when the client is dropped.
 /// That also means you will not keep receiving another pad's data if the serial
 /// is reused later.
 ///
@@ -1213,6 +1216,8 @@ impl TargetHandle<DualShock4, Ready> {
     /// Because the driver queue is bus-wide, other processes that listen for raw
     /// DS4 output can also observe this pad's output reports. That is a driver
     /// property, not something this crate can prevent.
+    ///
+    /// Needs ViGEmBus 1.19 or newer.
     ///
     /// # Errors
     ///

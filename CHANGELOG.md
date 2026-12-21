@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format is based on
   is capped at 5 s per pad. If it runs out, `unplug` and `unplug_all` return `BusError::Ioctl` with
   Win32 1460 (`ERROR_TIMEOUT`) instead of `Ok`, because the pad may still appear. A drop cannot
   report this, and a process that exits before the pad appears still leaves it behind until reboot.
+- Docs: `X360Notification::led_number` is 255 for a pad without an XInput slot, and a new
+  notification receiver may get old events first.
 
 ## [0.2.1]
 
